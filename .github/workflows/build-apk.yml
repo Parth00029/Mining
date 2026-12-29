@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   build-debug-apk:
-    name: Build Debug APK (ARM64 RandomX)
+    name: Build Debug APK
     runs-on: ubuntu-latest
 
     steps:
@@ -55,34 +55,6 @@ jobs:
             echo "::error::Java 17 or newer is required, but detected Java $JAVA_MAJOR."
             exit 1
           fi
-
-      - name: Install Android NDK and CMake for ARM64 RandomX
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
-          if [[ -z "$SDK_ROOT" ]]; then
-            echo "::error::ANDROID_SDK_ROOT / ANDROID_HOME is not set on runner."
-            exit 1
-          fi
-
-          SDKMANAGER="${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
-          if [[ ! -x "$SDKMANAGER" ]]; then
-            SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -n 1 || true)"
-          fi
-          if [[ -z "$SDKMANAGER" || ! -x "$SDKMANAGER" ]]; then
-            echo "::error::sdkmanager not found under $SDK_ROOT/cmdline-tools"
-            exit 1
-          fi
-
-          yes | "$SDKMANAGER" --licenses >/dev/null || true
-          "$SDKMANAGER" "ndk;27.2.12479018" "cmake;3.22.1"
-
-          echo "Installed NDK directories:"
-          ls -la "$SDK_ROOT/ndk"
-          echo "Installed CMake directories:"
-          ls -la "$SDK_ROOT/cmake"
 
       - name: Set up Gradle 9.3.1
         uses: gradle/actions/setup-gradle@v4
@@ -130,7 +102,7 @@ jobs:
           set -euo pipefail
           gradle :app:assembleDebug --stacktrace --no-daemon
 
-      - name: Verify debug APK and ARM64 RandomX native library
+      - name: Verify debug APK
         id: verify_apk
         shell: bash
         run: |
@@ -148,21 +120,23 @@ jobs:
             exit 1
           fi
 
-          if [[ ! -f "$EXPECTED_APK" || ! -s "$EXPECTED_APK" || "$EXPECTED_APK" != *.apk ]]; then
-            echo "::error::APK validation failed for $EXPECTED_APK"
+          if [[ ! -f "$EXPECTED_APK" ]]; then
+            echo "::error::$EXPECTED_APK exists but is not a regular file."
             exit 1
           fi
 
-          echo "Native libraries bundled in $EXPECTED_APK:"
-          unzip -l "$EXPECTED_APK" | grep -E '\.so$' || true
+          if [[ ! -s "$EXPECTED_APK" ]]; then
+            echo "::error::$EXPECTED_APK is empty."
+            exit 1
+          fi
 
-          if ! unzip -l "$EXPECTED_APK" | grep -q 'lib/arm64-v8a/libmyminer_native.so'; then
-            echo "::error::Expected native RandomX library lib/arm64-v8a/libmyminer_native.so is missing from $EXPECTED_APK!"
+          if [[ "$EXPECTED_APK" != *.apk ]]; then
+            echo "::error::$EXPECTED_APK does not have the .apk extension."
             exit 1
           fi
 
           APK_SIZE_BYTES="$(wc -c < "$EXPECTED_APK" | tr -d ' ')"
-          echo "Verified debug APK with RandomX ARM64 native library: $EXPECTED_APK (${APK_SIZE_BYTES} bytes)"
+          echo "Verified debug APK: $EXPECTED_APK (${APK_SIZE_BYTES} bytes)"
 
       - name: Upload debug APK artifact
         id: upload_artifact
@@ -230,13 +204,12 @@ jobs:
 
           NOTES_FILE="$(mktemp "${RUNNER_TEMP}/release-notes-XXXXXX.md")"
           cat > "$NOTES_FILE" <<EOF
-          Automatically generated debug APK built by GitHub Actions with Android NDK (arm64-v8a) and vendored Monero RandomX v1.2.1.
+          Automatically generated debug APK built by GitHub Actions.
 
           - **Workflow run number:** ${GITHUB_RUN_NUMBER}
           - **Workflow run attempt:** ${GITHUB_RUN_ATTEMPT}
           - **Source commit SHA:** \`${GITHUB_SHA}\`
           - **Asset filename:** \`${ASSET_NAME}\`
-          - **Native library verified:** \`lib/arm64-v8a/libmyminer_native.so\`
 
           **Notice:**
           - This APK is intended for testing only.
@@ -281,7 +254,6 @@ jobs:
               echo "- **Release title:** ${RELEASE_TITLE}"
               echo "- **Release tag:** \`${RELEASE_TAG}\`"
               echo "- **APK asset:** \`${ASSET_NAME}\`"
-              echo "- **Native library:** \`lib/arm64-v8a/libmyminer_native.so\` (RandomX v1.2.1)"
               echo "- **Direct Release page:** ${RELEASE_URL}"
               echo ""
               echo "Download the APK directly from the **Assets** section on the release page."
