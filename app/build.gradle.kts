@@ -9,15 +9,16 @@ plugins {
   alias(libs.plugins.google.services)
 }
 
-// Detect whether Android NDK and CMake are installed in the local SDK.
-// Cloud environments without NDK still build the full Kotlin/Compose APK cleanly,
-// while local Android Studio / NDK builds automatically compile arm64-v8a libmyminer_native.so.
+// Detect whether Android NDK and CMake are installed in the local/CI SDK.
+// Cloud environments without NDK still build the Kotlin/Compose APK cleanly,
+// while Android Studio / GitHub Actions with NDK + CMake compile real arm64-v8a libmyminer_native.so.
 val sdkRootPath: String? = System.getenv("ANDROID_SDK_ROOT") ?: System.getenv("ANDROID_HOME")
-val hasLocalNdk: Boolean =
-  sdkRootPath?.let { File(it, "ndk").listFiles()?.any { f -> f.isDirectory } == true } == true
-val hasLocalCmake: Boolean =
-  sdkRootPath?.let { File(it, "cmake").listFiles()?.any { f -> f.isDirectory } == true } == true
-val enableNativeBuild: Boolean = hasLocalNdk && hasLocalCmake
+val detectedNdkVersion: String? =
+  sdkRootPath?.let { File(it, "ndk").listFiles()?.filter { f -> f.isDirectory }?.maxOfOrNull { f -> f.name } }
+val detectedCmakeVersion: String? =
+  sdkRootPath?.let { File(it, "cmake").listFiles()?.filter { f -> f.isDirectory }?.maxOfOrNull { f -> f.name } }
+val enableNativeBuild: Boolean = detectedNdkVersion != null && detectedCmakeVersion != null
+val randomXVendored: Boolean = File(projectDir, "src/main/cpp/third_party/randomx/src/randomx.h").exists()
 
 android {
   namespace = "com.example"
@@ -33,11 +34,7 @@ android {
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
     buildConfigField("boolean", "NATIVE_BUILD_CONFIGURED", enableNativeBuild.toString())
-    buildConfigField(
-      "boolean",
-      "XMRIG_SOURCE_VENDORED",
-      File(projectDir, "src/main/cpp/third_party/xmrig/CMakeLists.txt").exists().toString(),
-    )
+    buildConfigField("boolean", "XMRIG_SOURCE_VENDORED", randomXVendored.toString())
 
     if (enableNativeBuild) {
       ndk {
@@ -51,18 +48,19 @@ android {
             listOf(
               "-DANDROID_STL=c++_shared",
               "-DANDROID_PLATFORM=android-26",
-              "-DMYMINER_WITH_XMRIG=${File(projectDir, "src/main/cpp/third_party/xmrig/CMakeLists.txt").exists()}",
+              "-DMYMINER_WITH_RANDOMX=${if (randomXVendored) "ON" else "OFF"}",
             )
         }
       }
     }
   }
 
-  if (enableNativeBuild) {
+  if (detectedNdkVersion != null && detectedCmakeVersion != null) {
+    ndkVersion = detectedNdkVersion
     externalNativeBuild {
       cmake {
         path = file("src/main/cpp/CMakeLists.txt")
-        version = "3.22.1"
+        version = detectedCmakeVersion
       }
     }
   }

@@ -1,43 +1,22 @@
-# MyMiner — Native Android Monero (XMR) CPU Miner Console
+# MyMiner — Native Android Monero (XMR) RandomX CPU Miner
 
-MyMiner is a native Kotlin + Jetpack Compose + Material 3 Android application (`minSdk = 26`, `targetSdk = 37`) designed around an honest C++/NDK/CMake JNI bridge targeting upstream GPL-3.0 [XMRig](https://github.com/xmrig/xmrig) (Monero RandomX, `rx/0`).
+MyMiner is a native Kotlin + Jetpack Compose + Material 3 Android application (`minSdk = 26`, `targetSdk = 37`) integrating the **official Monero RandomX v1.2.1** Proof-of-Work engine (`tevador/RandomX`, BSD 3-Clause, commit `102f8acf90a7649ada410de5499a7ec62e49e1da`) via C++/JNI and a **strict-TLS Monero Stratum JSON-RPC 2.0 client** (`StratumMiningClient.kt`) using Android's native Conscrypt CA store.
 
 > **Feasibility & Honesty Notice**
 > - **NO fake hashing loop**, **NO simulated hashrate**, **NO fabricated shares**, and **NO invented XMR earnings**.
-> - In this build container, **Android NDK / CMake** and vendored **XMRig (`libuv` + `OpenSSL` for `arm64-v8a`)** are **not installed**, so `libmyminer_native.so` and the RandomX CPU mining engine are explicitly marked **NOT INTEGRATED** at runtime.
-> - **Lava Yuva 2 (UNISOC T606, 3 GB Physical RAM)**: RandomX Fast Mode (~2080 MiB dataset) will **not** fit safely in 3 GB physical RAM (3 GB virtual RAM swap is not equivalent to physical RAM). Light Mode (~256 MiB cache + 2 MiB/thread) is still constrained and mobile CPU mining is **not profitable**.
+> - Full **GNU GPL v3.0** license text is preserved at `LICENSE`; RandomX v1.2.1 BSD 3-Clause license is at `app/src/main/cpp/third_party/randomx/LICENSE`.
+> - **Lava Yuva 2 (UNISOC T606, 3 GB Physical RAM)**: Uses **RandomX Light Mode** (`256 MiB` cache + `2 MiB` scratchpad/thread) with OS headroom guard. Fast Mode (`2080 MiB`) is disabled on 3 GB RAM devices. Mobile CPU mining is **not profitable**.
 
----
+## Phone-Only Cloud Build (GitHub Actions)
 
-## Implemented Architecture
+Because AI Studio's cloud container lacks Android NDK/CMake, push this repository to GitHub `main` (or trigger `workflow_dispatch`):
+1. `.github/workflows/build-apk.yml` installs **Android NDK `27.2.12479018`** and **CMake `3.22.1`** on `ubuntu-latest`.
+2. Builds `gradle :app:assembleDebug --stacktrace --no-daemon`, compiling genuine **`lib/arm64-v8a/libmyminer_native.so`** linked with **RandomX v1.2.1 (ARM64 JIT + `HWCAP_AES` + `RANDOMX_FLAG_SECURE` W^X with interpreted fallback)**.
+3. Explicitly verifies `lib/arm64-v8a/libmyminer_native.so` exists inside `app/build/outputs/apk/debug/app-debug.apk`.
+4. Uploads the `app-debug-apk` backup artifact and publishes the directly downloadable `.apk` under **GitHub Releases → Assets**.
 
-- **Dashboard UI**: Dark graphite (`#0B0D0F`) & charcoal (`#14181C`) with emerald green (`#10B981`) highlights, bundled `Space Grotesk` / `Inter` / `JetBrains Mono` typography, adaptive `NavigationBar` (phones) / `NavigationRail` (tablets/foldables).
-- **Real Telemetry (`DeviceTelemetryMonitor.kt`)**: Reads `Build.SUPPORTED_ABIS`, `ActivityManager.MemoryInfo`, `/proc/cpuinfo` (`aes`, `sha2`, `asimd`/`neon`), `PowerManager.currentThermalStatus`, `BatteryManager`, `/proc/stat` CPU%, and `/sys/class/thermal/` CPU temp — displaying **`N/A`** whenever Android blocks a sensor.
-- **Native JNI & CMake (`app/src/main/cpp/`)**: Complete `CMakeLists.txt`, `hardware_probe.{hpp,cpp}`, `xmrig_adapter.{hpp,cpp}`, `myminer_jni.{h,cpp}` targeting `arm64-v8a`.
-- **Pool Settings & Strict-TLS Stratum Verifier (`PoolValidator.kt`, `PoolConnectionTester.kt`)**: RFC-1123/IPv4 hostname checks, port range checks, Monero Base58 public address validation (`4...` 95/106 chars, `8...` 95 chars), seed-phrase blocking, and strict TLS certificate + HTTPS hostname verification (`endpointIdentificationAlgorithm = "HTTPS"`). No pool is hardcoded.
-- **Foreground Mining Service (`MiningForegroundService.kt`)**: `foregroundServiceType="specialUse"`, `START_NOT_STICKY`, Android 13+ `POST_NOTIFICATIONS` runtime flow, persistent notification with **Stop / Pause / Resume** actions, `OnThermalStatusChangedListener` pause/stop, battery cutoff & pause-while-charging guards.
-- **Persistence**: Preferences DataStore for conservative defaults (1 thread, low perf ON, pause while charging ON, TLS ON) + Room database for benchmark attempts and session logs.
+## Security & Thermal Protections
 
----
-
-## Building the Debug APK
-
-```bash
-./gradlew assembleDebug
-```
-
-Output location: `app/build/outputs/apk/debug/app-debug.apk`
-
-## Completing Upstream XMRig / RandomX Integration (Local Machine)
-
-See `app/src/main/cpp/third_party/xmrig/README.md` for exact steps to install Android NDK + CMake, cross-compile `libuv` & `OpenSSL 3.x` for `arm64-v8a`, vendor `xmrig` (GPL-3.0), and bind `xmrig::Controller` in `xmrig_adapter.cpp`.
-
-## Troubleshooting
-
-- **"Native Engine: NOT LOADED"**: Normal when built without Android NDK / CMake or without vendored XMRig sources. Install NDK + CMake in Android Studio SDK Manager to compile `libmyminer_native.so`.
-- **CPU Temp or CPU Usage displays `N/A`**: Android 13 SELinux restricts `/proc/stat` and some `/sys/class/thermal/` zones for non-root apps. MyMiner refuses to fabricate readings.
-- **TLS verification failed**: Pool server certificate is expired, self-signed, or mismatched with the hostname. MyMiner never disables TLS certificate verification.
-
-## License
-
-See `LICENSE` and `THIRD_PARTY_NOTICES.md`. Upstream XMRig integration is governed by **GNU GPL v3.0**.
+- Strict TLS certificate + HTTPS hostname verification (`endpointIdentificationAlgorithm = "HTTPS"`) — never disabled.
+- No hardcoded pools, no private keys, no seed phrases (explicitly rejected by validator).
+- `START_NOT_STICKY` foreground service (`specialUse`) with persistent Stop/Pause/Resume notification, Android 13+ `POST_NOTIFICATIONS` runtime flow, thermal pause/stop listener, pause-while-charging toggle, and critical battery cutoff.

@@ -4,14 +4,20 @@ import com.example.BuildConfig
 import com.example.model.MiningStatus
 import com.example.model.NativeEngineInfo
 import com.example.model.NativeEngineSnapshot
+import org.json.JSONArray
 import org.json.JSONObject
 
+data class NativeFoundShare(
+  val jobId: String,
+  val nonceHex: String,
+  val resultHashHex: String,
+)
+
 /**
- * JNI bridge to `libmyminer_native.so` (`app/src/main/cpp/myminer_jni.cpp`).
+ * JNI bridge to `libmyminer_native.so` (official Monero RandomX v1.2.1).
  *
  * Strictly honest: if the native library is not compiled into this APK (e.g., built without NDK)
- * or upstream GPL-3.0 XMRig/RandomX sources are not linked, this class reports that explicitly
- * and never substitutes simulated hashing or fabricated metrics.
+ * it reports that explicitly and never substitutes simulated hashing or fabricated metrics.
  */
 object NativeMinerBridge {
 
@@ -29,7 +35,7 @@ object NativeMinerBridge {
     } catch (t: UnsatisfiedLinkError) {
       error =
         if (!BuildConfig.NATIVE_BUILD_CONFIGURED) {
-          "lib$NATIVE_LIB_NAME.so was not compiled into this APK because Android NDK/CMake were unavailable in the build environment."
+          "lib$NATIVE_LIB_NAME.so was not compiled into this APK because Android NDK/CMake were unavailable in the build environment. Push to GitHub Actions to build the ARM64 native RandomX library in the cloud."
         } else {
           "Failed to load lib$NATIVE_LIB_NAME.so: ${t.message ?: "UnsatisfiedLinkError"}"
         }
@@ -45,6 +51,14 @@ object NativeMinerBridge {
   private external fun nativeStartBenchmark(threads: Int, maxDurationSeconds: Int): String
   private external fun nativeStopBenchmark()
   private external fun nativeStartMining(configJson: String): String
+  private external fun nativeSetMiningJob(
+    jobId: String,
+    blobHex: String,
+    seedHashHex: String,
+    targetHex: String,
+  ): String
+  private external fun nativePollFoundSharesJson(): String
+  private external fun nativeRecordShareOutcome(accepted: Boolean, errorMsg: String)
   private external fun nativePauseMining()
   private external fun nativeResumeMining()
   private external fun nativeStopMining()
@@ -55,9 +69,11 @@ object NativeMinerBridge {
       return NativeEngineInfo(
         libraryLoaded = false,
         xmrigIntegrated = false,
-        engineName = "XMRig (NOT INTEGRATED)",
-        engineVersion = "unavailable",
-        license = "GPL-3.0 (upstream XMRig)",
+        engineName =
+          if (BuildConfig.XMRIG_SOURCE_VENDORED) "RandomX v1.2.1 (NOT COMPILED)"
+          else "RandomX (NOT INTEGRATED)",
+        engineVersion = if (BuildConfig.XMRIG_SOURCE_VENDORED) "1.2.1 (source vendored)" else "unavailable",
+        license = "BSD-3-Clause (RandomX) + GPL-3.0",
         algorithm = "rx/0 (Monero RandomX)",
         statusDetail =
           loadErrorMessage
@@ -72,9 +88,9 @@ object NativeMinerBridge {
         NativeEngineInfo(
           libraryLoaded = true,
           xmrigIntegrated = json.optBoolean("xmrigIntegrated", false),
-          engineName = json.optString("engineName", "XMRig"),
-          engineVersion = json.optString("engineVersion", "unknown"),
-          license = json.optString("license", "GPL-3.0"),
+          engineName = json.optString("engineName", "RandomX v1.2.1"),
+          engineVersion = json.optString("engineVersion", "1.2.1"),
+          license = json.optString("license", "BSD-3-Clause + GPL-3.0"),
           algorithm = json.optString("algorithm", "rx/0 (Monero RandomX)"),
           statusDetail = json.optString("statusDetail", ""),
         )
@@ -83,9 +99,9 @@ object NativeMinerBridge {
         NativeEngineInfo(
           libraryLoaded = true,
           xmrigIntegrated = false,
-          engineName = "XMRig (JNI error)",
+          engineName = "RandomX (JNI error)",
           engineVersion = "error",
-          license = "GPL-3.0",
+          license = "BSD-3-Clause + GPL-3.0",
           algorithm = "rx/0 (Monero RandomX)",
           statusDetail = "JNI call failed: ${ex.message}",
           loadError = ex.message,
@@ -98,10 +114,7 @@ object NativeMinerBridge {
     return runCatching { JSONObject(nativeProbeHardwareJson()) }.getOrNull()
   }
 
-  /**
-   * Starts a bounded native RandomX benchmark.
-   * @return null on success, or an explicit honest error message if unavailable/failed.
-   */
+  /** Starts a bounded non-blocking native RandomX benchmark. Returns null on start success. */
   fun startBenchmark(threads: Int, maxDurationSeconds: Int): String? {
     if (!isLibraryLoaded) {
       return loadErrorMessage
@@ -120,21 +133,53 @@ object NativeMinerBridge {
     }
   }
 
-  /**
-   * Starts native RandomX pool mining with validated JSON configuration.
-   * @return null on success, or an explicit honest error message.
-   */
+  /** Starts native RandomX Light Mode worker coordinator. Returns null on success. */
   fun startMining(configJson: String): String? {
     if (!isLibraryLoaded) {
       return loadErrorMessage
         ?: "Cannot start RandomX mining: lib$NATIVE_LIB_NAME.so is not loaded. " +
-          "Use Pool Settings to verify Stratum TCP/TLS reachability separately."
+          "Build via GitHub Actions to include the compiled ARM64 RandomX native library."
     }
     return runCatching {
         val result = nativeStartMining(configJson)
         result.ifBlank { null }
       }
       .getOrElse { ex -> "JNI startMining error: ${ex.message}" }
+  }
+
+  fun setMiningJob(jobId: String, blobHex: String, seedHashHex: String, targetHex: String): String? {
+    if (!isLibraryLoaded) return loadErrorMessage ?: "Native library not loaded."
+    return runCatching {
+        val result = nativeSetMiningJob(jobId, blobHex, seedHashHex, targetHex)
+        result.ifBlank { null }
+      }
+      .getOrElse { ex -> "JNI setMiningJob error: ${ex.message}" }
+  }
+
+  fun pollFoundShares(): List<NativeFoundShare> {
+    if (!isLibraryLoaded) return emptyList()
+    return runCatching {
+        val raw = nativePollFoundSharesJson()
+        val arr = JSONArray(raw)
+        buildList {
+          for (i in 0 until arr.length()) {
+            val obj = arr.getJSONObject(i)
+            val jobId = obj.optString("jobId", "")
+            val nonce = obj.optString("nonce", "")
+            val result = obj.optString("result", "")
+            if (jobId.isNotBlank() && nonce.length == 8 && result.length == 64) {
+              add(NativeFoundShare(jobId = jobId, nonceHex = nonce, resultHashHex = result))
+            }
+          }
+        }
+      }
+      .getOrDefault(emptyList())
+  }
+
+  fun recordShareOutcome(accepted: Boolean, errorMsg: String = "") {
+    if (isLibraryLoaded) {
+      runCatching { nativeRecordShareOutcome(accepted, errorMsg) }
+    }
   }
 
   fun pauseMining() {

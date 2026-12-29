@@ -23,8 +23,12 @@ import com.example.data.local.MiningSessionEntity
 import com.example.hardware.DeviceTelemetryMonitor
 import com.example.model.MinerSettings
 import com.example.model.MiningStatus
+import com.example.model.PoolConnectionResult
 import com.example.model.ThermalLevel
 import com.example.nativebridge.NativeMinerBridge
+import com.example.pool.StratumJob
+import com.example.pool.StratumListener
+import com.example.pool.StratumMiningClient
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -37,13 +41,19 @@ import kotlinx.coroutines.launch
 
 /**
  * Foreground service strictly started by explicit user action.
- * Never restarts automatically (START_NOT_STICKY), never hides mining,
- * enforces Android thermal & battery safety protections, and cleanly stops on request.
+ * Coordinates:
+ * - Strict-TLS Monero Stratum JSON-RPC 2.0 session (StratumMiningClient)
+ * - Real native RandomX v1.2.1 Light Mode worker threads (NativeMinerBridge)
+ * - Android thermal & battery safety protections
+ *
+ * Never restarts automatically (START_NOT_STICKY), never hides mining, and never fabricates metrics.
  */
 class MiningForegroundService : Service() {
 
   private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
   private var sessionJob: Job? = null
+  private var stratumJob: Job? = null
+  private var stratumClient: StratumMiningClient? = null
   private var wakeLock: PowerManager.WakeLock? = null
   private var powerManager: PowerManager? = null
   private var thermalListener: Any? = null
@@ -95,24 +105,31 @@ class MiningForegroundService : Service() {
       ACTION_STOP -> stopWithReason("Stopped by user.")
       else -> stopSelf()
     }
-    // Never secretly restart mining after OS process kill.
     return START_NOT_STICKY
   }
 
   private fun handleStartMining() {
     val repo = (application as MyMinerApplication).repository
-    promoteToForeground(buildNotification(MiningStatus.INITIALIZING, "Checking device & engine…"))
+    promoteToForeground(buildNotification(MiningStatus.INITIALIZING, "Checking device & RandomX…"))
 
     sessionJob?.cancel()
+    stratumJob?.cancel()
+    stratumClient?.disconnect()
+
     sessionJob =
       serviceScope.launch {
         currentSettings = repo.settingsFlow.first()
         sessionStartedAtMillis = System.currentTimeMillis()
         currentStatus = MiningStatus.INITIALIZING
         lastReason = "Initializing RandomX safety checks…"
-        repo.updateLiveTelemetry(currentStatus, currentSettings.selectedThreads, currentSettings.lowPerformanceMode, lastReason)
+        repo.updateLiveTelemetry(
+          currentStatus,
+          currentSettings.selectedThreads,
+          currentSettings.lowPerformanceMode,
+          lastReason,
+        )
 
-        // Check battery before starting
+        // Battery safety check
         val battery = DeviceTelemetryMonitor(applicationContext).readBatterySnapshot()
         if (battery.levelPercent != null && battery.levelPercent <= currentSettings.criticalBatteryCutoffPercent) {
           stopWithReason("Refused to start: battery is critically low (${battery.levelPercent}%).")
@@ -123,7 +140,7 @@ class MiningForegroundService : Service() {
           return@launch
         }
 
-        // Check thermal status before starting
+        // Thermal safety check
         val thermal = DeviceTelemetryMonitor(applicationContext).readThermalSnapshot(battery.temperatureCelsius)
         if (thermal.level.isSevere) {
           stopWithReason("Refused to start: device thermal status is ${thermal.level.label}.")
@@ -138,7 +155,7 @@ class MiningForegroundService : Service() {
           repo.recordSession(
             MiningSessionEntity(
               startedAtMillis = sessionStartedAtMillis,
-              mode = "Pool Mining (rx/0)",
+              mode = "Pool Mining (RandomX rx/0 Light)",
               threads = currentSettings.selectedThreads,
               lowPerformanceMode = currentSettings.lowPerformanceMode,
               poolHostname = currentSettings.poolConfig.hostname.ifBlank { "Unconfigured" },
@@ -148,10 +165,9 @@ class MiningForegroundService : Service() {
           )
         activeSessionId = sessionId
 
-        // Attempt real native RandomX start via JNI.
+        // Start native RandomX v1.2.1 coordinator (non-blocking)
         val configJson = repo.buildMiningConfigJson(currentSettings)
         val nativeError = NativeMinerBridge.startMining(configJson)
-
         if (nativeError != null) {
           currentStatus = MiningStatus.ERROR
           lastReason = nativeError
@@ -162,34 +178,110 @@ class MiningForegroundService : Service() {
             message = nativeError,
           )
           finalizeSessionRecord("Error", nativeError, 0L)
-          notifyStatus(MiningStatus.ERROR, "Engine unavailable — stopped")
+          notifyStatus(MiningStatus.ERROR, "RandomX unavailable — stopped")
           releaseWakeLock()
           stopForegroundCompat()
           stopSelf()
           return@launch
         }
 
-        // Real native engine active — acquire partial wake lock and poll real telemetry.
         acquireWakeLock()
-        currentStatus = MiningStatus.MINING
-        lastReason = "Native XMRig RandomX engine active."
-        notifyStatus(currentStatus, "Active · ${currentSettings.selectedThreads} thread(s)")
+        currentStatus = MiningStatus.CONNECTING
+        lastReason = "Connecting to Stratum pool…"
+        notifyStatus(currentStatus, "Connecting to ${currentSettings.poolConfig.hostname}…")
 
-        var elapsed = 0L
-        while (isActive && currentStatus != MiningStatus.STOPPED) {
-          elapsed = ((System.currentTimeMillis() - sessionStartedAtMillis) / 1000L).coerceAtLeast(0L)
-          repo.updateLiveTelemetry(
-            status = currentStatus,
-            threads = currentSettings.selectedThreads,
-            lowPerf = currentSettings.lowPerformanceMode,
-            message = lastReason,
-            durationSeconds = elapsed,
+        val client =
+          StratumMiningClient(
+            object : StratumListener {
+              override fun onConnectionUpdate(result: PoolConnectionResult) {
+                repo.updatePoolConnection(result)
+              }
+
+              override fun onJobReceived(job: StratumJob) {
+                val jobErr =
+                  NativeMinerBridge.setMiningJob(
+                    jobId = job.jobId,
+                    blobHex = job.blobHex,
+                    seedHashHex = job.seedHashHex,
+                    targetHex = job.targetHex,
+                  )
+                if (jobErr != null) {
+                  lastReason = "Job rejected: $jobErr"
+                } else if (currentStatus != MiningStatus.PAUSED) {
+                  currentStatus = MiningStatus.MINING
+                  lastReason =
+                    "RandomX Light active · diff ${job.difficulty ?: "N/A"}"
+                }
+              }
+
+              override fun onShareResult(accepted: Boolean, errorMessage: String?) {
+                NativeMinerBridge.recordShareOutcome(accepted, errorMessage.orEmpty())
+                if (!accepted && !errorMessage.isNullOrBlank()) {
+                  lastReason = "Share rejected: $errorMessage"
+                }
+              }
+
+              override fun onDisconnected(reason: String) {
+                if (currentStatus != MiningStatus.STOPPED && currentStatus != MiningStatus.ERROR) {
+                  stopWithReason("Error: Stratum disconnected ($reason)")
+                }
+              }
+            }
           )
-          val snap = NativeMinerBridge.getSnapshot()
-          val hrText =
-            if (snap.hashrateCurrent > 0.0) String.format("%.1f H/s", snap.hashrateCurrent) else "N/A"
-          notifyStatus(currentStatus, "$hrText · ${currentSettings.selectedThreads} thread(s)")
-          delay(2_000L)
+        stratumClient = client
+
+        stratumJob =
+          serviceScope.launch(Dispatchers.IO) {
+            client.connectAndRun(currentSettings.poolConfig)
+          }
+
+        var tick = 0
+        while (isActive && currentStatus != MiningStatus.STOPPED && currentStatus != MiningStatus.ERROR) {
+          // Submit any genuine RandomX shares found by native worker threads
+          val shares = NativeMinerBridge.pollFoundShares()
+          for (share in shares) {
+            client.submitShare(share)
+          }
+
+          // Send Stratum keepalived every ~60 seconds
+          if (tick > 0 && tick % 120 == 0 && client.isConnected) {
+            serviceScope.launch(Dispatchers.IO) { client.sendKeepAlive() }
+          }
+
+          // Update telemetry every ~2 seconds
+          if (tick % 4 == 0) {
+            val snap = NativeMinerBridge.getSnapshot()
+            if (snap.state == MiningStatus.ERROR && !snap.lastError.isNullOrBlank()) {
+              stopWithReason("Error: ${snap.lastError}")
+              break
+            }
+            val elapsed = ((System.currentTimeMillis() - sessionStartedAtMillis) / 1000L).coerceAtLeast(0L)
+            val displayStatus =
+              when {
+                currentStatus == MiningStatus.PAUSED -> MiningStatus.PAUSED
+                snap.state == MiningStatus.MINING -> MiningStatus.MINING
+                snap.state == MiningStatus.INITIALIZING -> MiningStatus.INITIALIZING
+                else -> currentStatus
+              }
+            currentStatus = displayStatus
+            repo.updateLiveTelemetry(
+              status = displayStatus,
+              threads = currentSettings.selectedThreads,
+              lowPerf = currentSettings.lowPerformanceMode,
+              message = snap.lastError ?: lastReason,
+              durationSeconds = elapsed,
+            )
+            val hrText =
+              if (snap.hashrateCurrent > 0.0) String.format("%.1f H/s", snap.hashrateCurrent)
+              else "Initializing…"
+            notifyStatus(
+              displayStatus,
+              "$hrText · ${snap.acceptedShares} acc / ${snap.rejectedShares} rej",
+            )
+          }
+
+          tick++
+          delay(500L)
         }
       }
   }
@@ -229,15 +321,23 @@ class MiningForegroundService : Service() {
 
   private fun stopWithReason(reason: String) {
     val wasRunning = currentStatus != MiningStatus.STOPPED
+    val finalStatus =
+      if (reason.startsWith("Error") || reason.startsWith("Refused")) MiningStatus.ERROR
+      else MiningStatus.STOPPED
+    currentStatus = finalStatus
+    lastReason = reason
+
+    stratumClient?.disconnect()
+    stratumClient = null
+    stratumJob?.cancel()
+    stratumJob = null
     NativeMinerBridge.stopMining()
     sessionJob?.cancel()
     sessionJob = null
+
     val elapsed =
       if (sessionStartedAtMillis > 0L) ((System.currentTimeMillis() - sessionStartedAtMillis) / 1000L).coerceAtLeast(0L)
       else 0L
-    val finalStatus = if (reason.startsWith("Error") || reason.startsWith("Refused")) MiningStatus.ERROR else MiningStatus.STOPPED
-    currentStatus = finalStatus
-    lastReason = reason
     releaseWakeLock()
     val repo = (application as MyMinerApplication).repository
     repo.updateLiveTelemetry(finalStatus, currentSettings.selectedThreads, currentSettings.lowPerformanceMode, reason, elapsed)
@@ -258,7 +358,7 @@ class MiningForegroundService : Service() {
         startedAtMillis = sessionStartedAtMillis,
         endedAtMillis = System.currentTimeMillis(),
         durationSeconds = durationSeconds,
-        mode = "Pool Mining (rx/0)",
+        mode = "Pool Mining (RandomX rx/0 Light)",
         threads = currentSettings.selectedThreads,
         lowPerformanceMode = currentSettings.lowPerformanceMode,
         poolHostname = currentSettings.poolConfig.hostname.ifBlank { "Unconfigured" },
@@ -311,7 +411,6 @@ class MiningForegroundService : Service() {
         ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MyMiner::ActiveMiningSession")
         ?.apply {
           setReferenceCounted(false)
-          // Bounded timeout so lock can never leak indefinitely
           acquire(60 * 60 * 1000L)
         }
   }
@@ -359,7 +458,12 @@ class MiningForegroundService : Service() {
         .setContentTitle("MyMiner · ${status.label}")
         .setContentText(contentText)
         .setContentIntent(openIntent)
-        .setOngoing(status == MiningStatus.MINING || status == MiningStatus.INITIALIZING || status == MiningStatus.PAUSED)
+        .setOngoing(
+          status == MiningStatus.MINING ||
+            status == MiningStatus.INITIALIZING ||
+            status == MiningStatus.CONNECTING ||
+            status == MiningStatus.PAUSED
+        )
         .setPriority(NotificationCompat.PRIORITY_LOW)
         .setCategory(NotificationCompat.CATEGORY_SERVICE)
         .addAction(0, getString(R.string.notif_action_stop), stopIntent)
@@ -409,6 +513,7 @@ class MiningForegroundService : Service() {
   }
 
   override fun onDestroy() {
+    stratumClient?.disconnect()
     NativeMinerBridge.stopMining()
     releaseWakeLock()
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {

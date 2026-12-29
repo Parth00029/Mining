@@ -8,6 +8,7 @@ import com.example.data.preferences.MinerSettingsDataStore
 import com.example.hardware.DeviceTelemetryMonitor
 import com.example.model.CheckState
 import com.example.model.CompatibilityCheckItem
+import com.example.model.ConnectionState
 import com.example.model.EarningsSnapshot
 import com.example.model.HardwareReport
 import com.example.model.LiveTelemetry
@@ -18,16 +19,19 @@ import com.example.model.PoolConfig
 import com.example.model.PoolConnectionResult
 import com.example.nativebridge.NativeMinerBridge
 import com.example.pool.PoolConnectionTester
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
 /**
  * Single source of truth coordinating Room persistence, DataStore preferences,
- * real device telemetry, strict-TLS Stratum pool testing, and JNI bridge calls.
+ * real device telemetry, strict-TLS Stratum pool testing, and native RandomX v1.2.1 JNI calls.
  */
 class MiningRepository(context: Context) {
 
@@ -64,13 +68,22 @@ class MiningRepository(context: Context) {
     val hw = telemetryMonitor.inspectHardware()
     _nativeEngineInfo.value = info
     _hardwareReport.value = hw
+    val nativeSnap = NativeMinerBridge.getSnapshot()
     _liveTelemetry.update { current ->
       sampleTelemetry(
         status = current.miningStatus,
         threads = current.activeThreads,
         lowPerf = current.lowPerformanceMode,
         message = current.lastStatusMessage,
-        durationSeconds = current.durationSeconds,
+        durationSeconds =
+          if (nativeSnap.uptimeSeconds > 0L) nativeSnap.uptimeSeconds else current.durationSeconds,
+      ).copy(
+        hashrateHps = if (nativeSnap.hashrateCurrent > 0.0) nativeSnap.hashrateCurrent else current.hashrateHps,
+        avgHashrateHps = if (nativeSnap.hashrateAvg > 0.0) nativeSnap.hashrateAvg else current.avgHashrateHps,
+        peakHashrateHps = if (nativeSnap.hashratePeak > 0.0) nativeSnap.hashratePeak else current.peakHashrateHps,
+        acceptedShares = nativeSnap.acceptedShares,
+        rejectedShares = nativeSnap.rejectedShares,
+        submittedShares = nativeSnap.submittedShares,
       )
     }
   }
@@ -93,6 +106,10 @@ class MiningRepository(context: Context) {
         rejectedShares = nativeSnap.rejectedShares,
         submittedShares = nativeSnap.submittedShares,
       )
+  }
+
+  fun updatePoolConnection(result: PoolConnectionResult) {
+    _poolConnection.value = result
   }
 
   private fun sampleTelemetry(
@@ -150,20 +167,20 @@ class MiningRepository(context: Context) {
         value = hw.primaryAbi,
         detail =
           if (hw.isArm64) "64-bit ARMv8 ABI confirmed."
-          else "Non-ARM64 ABI (${hw.supportedAbis.joinToString()}). XMRig ARM64 binary will not load.",
+          else "Non-ARM64 ABI (${hw.supportedAbis.joinToString()}). RandomX ARM64 build targets arm64-v8a.",
         state = if (hw.isArm64) CheckState.PASS else CheckState.FAIL,
       ),
       CompatibilityCheckItem(
         id = "native_lib",
         title = "Native Library (JNI)",
-        value = if (engine.libraryLoaded) "Loaded" else "Missing",
+        value = if (engine.libraryLoaded) "Loaded" else "Not Compiled",
         detail = engine.loadError ?: "libmyminer_native.so loaded successfully.",
         state = if (engine.libraryLoaded) CheckState.PASS else CheckState.FAIL,
       ),
       CompatibilityCheckItem(
         id = "xmrig_engine",
-        title = "XMRig / RandomX Core",
-        value = if (engine.xmrigIntegrated) "Linked" else "NOT INTEGRATED",
+        title = "RandomX v1.2.1 Core (rx/0)",
+        value = if (engine.xmrigIntegrated) "Linked & Ready" else engine.engineName,
         detail = engine.statusDetail,
         state = if (engine.xmrigIntegrated) CheckState.PASS else CheckState.FAIL,
       ),
@@ -205,37 +222,87 @@ class MiningRepository(context: Context) {
     )
   }
 
-  suspend fun runRealBenchmark(threads: Int, durationLimitSeconds: Int): BenchmarkResultEntity {
-    refreshDeviceAndEngine()
-    val hw = _hardwareReport.value
-    val startMs = System.currentTimeMillis()
-    val errorMsg = NativeMinerBridge.startBenchmark(threads, durationLimitSeconds)
-    val snap = NativeMinerBridge.getSnapshot()
-    val succeeded = errorMsg == null && snap.hashrateCurrent > 0.0
+  /**
+   * Executes a bounded real RandomX Light Mode benchmark on Dispatchers.Default,
+   * polling real native worker progress until completion or error.
+   */
+  suspend fun runRealBenchmark(threads: Int, durationLimitSeconds: Int): BenchmarkResultEntity =
+    withContext(Dispatchers.Default) {
+      refreshDeviceAndEngine()
+      val hw = _hardwareReport.value
+      val startMs = System.currentTimeMillis()
+      val startError = NativeMinerBridge.startBenchmark(threads, durationLimitSeconds)
 
-    val record =
-      BenchmarkResultEntity(
-        timestampMillis = startMs,
-        threads = threads,
-        durationLimitSeconds = durationLimitSeconds,
-        succeeded = succeeded,
-        measuredHashrateHps = if (succeeded) snap.hashrateCurrent else null,
-        algorithm = "rx/0 (Monero RandomX)",
-        randomXMode = "light (256 MiB)",
-        availableRamMb = hw.availableRamMb,
-        hardwareAbi = hw.primaryAbi,
-        hasAes = hw.hasHardwareAes,
-        errorMessage = errorMsg ?: if (!succeeded) "Native engine returned no measured RandomX hashes." else null,
-      )
+      if (startError != null) {
+        val record =
+          BenchmarkResultEntity(
+            timestampMillis = startMs,
+            threads = threads,
+            durationLimitSeconds = durationLimitSeconds,
+            succeeded = false,
+            measuredHashrateHps = null,
+            algorithm = "rx/0 (Monero RandomX)",
+            randomXMode = "light (256 MiB)",
+            availableRamMb = hw.availableRamMb,
+            hardwareAbi = hw.primaryAbi,
+            hasAes = hw.hasHardwareAes,
+            errorMessage = startError,
+          )
+        benchmarkDao.insert(record)
+        return@withContext record
+      }
 
-    benchmarkDao.insert(record)
-    return record
-  }
+      // Poll real native coordinator until it completes or hits hard safety timeout (+20s for cache init).
+      val hardDeadlineMs = startMs + (durationLimitSeconds + 20L) * 1000L
+      var snap = NativeMinerBridge.getSnapshot()
+      while (System.currentTimeMillis() < hardDeadlineMs) {
+        delay(500L)
+        snap = NativeMinerBridge.getSnapshot()
+        updateLiveTelemetry(
+          status = snap.state,
+          threads = threads,
+          lowPerf = false,
+          message = snap.lastError ?: "Benchmarking RandomX v1.2.1 (Light Mode)…",
+          durationSeconds = snap.uptimeSeconds,
+        )
+        if (snap.state == MiningStatus.STOPPED || snap.state == MiningStatus.ERROR) {
+          break
+        }
+      }
+      if (snap.state == MiningStatus.BENCHMARKING || snap.state == MiningStatus.INITIALIZING) {
+        NativeMinerBridge.stopBenchmark()
+        snap = NativeMinerBridge.getSnapshot()
+      }
+
+      val measured = snap.hashrateAvg.takeIf { it > 0.0 } ?: snap.hashrateCurrent.takeIf { it > 0.0 }
+      val succeeded = snap.state != MiningStatus.ERROR && measured != null && measured > 0.0
+
+      val record =
+        BenchmarkResultEntity(
+          timestampMillis = startMs,
+          threads = threads,
+          durationLimitSeconds = durationLimitSeconds,
+          succeeded = succeeded,
+          measuredHashrateHps = measured,
+          algorithm = "rx/0 (Monero RandomX)",
+          randomXMode = "light (256 MiB)",
+          availableRamMb = hw.availableRamMb,
+          hardwareAbi = hw.primaryAbi,
+          hasAes = hw.hasHardwareAes,
+          errorMessage =
+            if (succeeded) null
+            else snap.lastError ?: "RandomX benchmark returned no measured hashes.",
+        )
+
+      benchmarkDao.insert(record)
+      updateLiveTelemetry(MiningStatus.STOPPED, threads, true, if (succeeded) "Benchmark completed" else record.errorMessage)
+      record
+    }
 
   suspend fun testPoolConnection(config: PoolConfig): PoolConnectionResult {
     _poolConnection.value =
       PoolConnectionResult(
-        connectionState = com.example.model.ConnectionState.TESTING,
+        connectionState = ConnectionState.TESTING,
         statusMessage = "Testing Stratum ${if (config.tlsEnabled) "TLS" else "TCP"} handshake…",
       )
     val result = poolTester.testConnection(config)
@@ -249,8 +316,7 @@ class MiningRepository(context: Context) {
       .put("algo", "rx/0")
       .put("threads", settings.selectedThreads)
       .put("lowPerformanceMode", settings.lowPerformanceMode)
-      .put("maxCpuUsagePercent", if (settings.lowPerformanceMode) 25 else 75)
-      .put("randomXLightMode", !_hardwareReport.value.fitsRandomXFast)
+      .put("randomXLightMode", true)
       .put(
         "pool",
         JSONObject()
