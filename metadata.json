@@ -1,0 +1,6 @@
+{
+  "name": "MyMiner",
+  "description": "Native Android Monero (XMR) RandomX CPU miner console with real hardware diagnostics, thermal safety guards, pool verification, and XMRig JNI integration layer.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

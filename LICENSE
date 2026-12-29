@@ -1,0 +1,16 @@
+MyMiner — License Notice
+=========================
+
+This project incorporates an optional JNI integration boundary targeting upstream
+XMRig (https://github.com/xmrig/xmrig), which is licensed under the GNU General
+Public License, Version 3.0 (GPL-3.0).
+
+If you compile and distribute MyMiner linked with upstream XMRig or RandomX code
+governed by GPL-3.0, the resulting combined work MUST be distributed under the
+terms of the GNU General Public License v3.0, including:
+  1. Preserving all copyright and license notices.
+  2. Providing the complete corresponding source code (including any modified
+     XMRig files and build scripts) under GPL-3.0.
+  3. Providing clear notices of modifications made.
+
+Full text of GNU GPL v3.0: https://www.gnu.org/licenses/gpl-3.0.txt

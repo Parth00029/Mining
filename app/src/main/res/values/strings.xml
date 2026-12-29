@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">MyMiner</string>
+    <string name="notif_channel_mining_name">Mining Session</string>
+    <string name="notif_channel_mining_desc">Persistent notification while an explicitly user-started Monero mining or benchmark session is active.</string>
+    <string name="notif_action_stop">Stop</string>
+    <string name="notif_action_pause">Pause</string>
+    <string name="notif_action_resume">Resume</string>
+    <string name="fgs_special_use_subtype">User-initiated local CPU cryptocurrency mining and hardware benchmarking session with live thermal and battery safety monitoring.</string>
+    <string name="cd_app_logo">MyMiner emblem</string>
+    <string name="cd_status_indicator">Mining status indicator</string>
+    <string name="cd_refresh_telemetry">Refresh device telemetry</string>
+    <string name="cd_toggle_password">Toggle pool password visibility</string>
+    <string name="cd_delete_record">Delete saved record</string>
+    <string name="cd_security_notice">Security and privacy notice</string>
+    <string name="cd_thermal_status">Device thermal status</string>
+    <string name="cd_battery_status">Device battery status</string>
+    <string name="cd_back">Navigate back</string>
+    <string name="cd_clear_history">Clear history</string>
+</resources>
